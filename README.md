@@ -1,12 +1,15 @@
 # TFT Analyzer
 
-聯盟戰棋（Teamfight Tactics）個人戰績分析與賽後覆盤後端系統。
+聯盟戰棋（Teamfight Tactics）個人戰績分析與賽後覆盤系統。
 
 ## 架構概覽
 
-- **FastAPI**：非同步 REST API（內建 `/docs` Swagger 測試介面）
-- **Riot TFT API Client**：內建非同步 Rate Limiter 與 `HTTP 429` 自動重試，並自動處理台灣伺服器（`TW2`：`account-v1` 走 `asia`、`tft-match-v1` 走 `sea`）區域路由
-- **PostgreSQL 16 + Redis 7**：透過 Docker Compose 一鍵啟動，儲存玩家、對局原始 JSONB 與查詢快取
+- **FastAPI 後端**：非同步 REST API（內建 `/docs` Swagger 測試介面）
+- **Riot TFT API Client**：非同步雙視窗 Rate Limiter + `HTTP 429` 自動重試，並自動處理台灣伺服器（`TW2`：`account-v1` 走 `asia`、`tft-match-v1` 走 `sea`）區域路由
+- **PostgreSQL 16**：儲存玩家、對局原始 `JSONB` 與參與者成績，支援**增量同步**（已抓過的對局自動跳過）
+- **Riot Data Dragon 遊戲字典**：資料驅動設計，一鍵同步最新賽季繁體中文英雄／羈絆／裝備名稱與官方圖示
+- **Redis 7 快取（Cache-Aside）**：加速個人總覽查詢（回傳 `X-Cache: HIT / MISS`），同步新對局時自動清除過期快取，並具備連線異常優雅降級
+- **Streamlit 儀表板**：互動式戰績總覽、名次走勢圖、常用棋子／羈絆頭像與對局明細
 
 ## 快速開始
 
@@ -32,21 +35,25 @@ uv sync
 
 ```powershell
 docker compose up -d
+uv run python scripts/init_db.py
+uv run python scripts/sync_static_data.py --locale zh_TW
 ```
 
-### 4. 快速測試 Riot API 連線
+### 4. 啟動 FastAPI 後端
 
 ```powershell
-uv run python scripts/test_riot_api.py "你的RiotID" "你的Tag" --platform tw2 --count 5
+uv run uvicorn app.main:app --port 8001 --reload
 ```
 
-### 5. 啟動 FastAPI 伺服器
+開啟 [http://127.0.0.1:8001/docs](http://127.0.0.1:8001/docs) 即可直接互動測試 API。
+
+### 5. 啟動 Streamlit 視覺化儀表板（另開一個終端機）
 
 ```powershell
-uv run uvicorn app.main:app --reload
+uv run streamlit run frontend/dashboard.py
 ```
 
-開啟瀏覽器前往 [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs) 即可直接測試 API。
+開啟 [http://localhost:8501](http://localhost:8501) 即可查看你的戰績總覽與圖表！
 
 ## 執行測試與程式碼檢查
 
@@ -54,3 +61,24 @@ uv run uvicorn app.main:app --reload
 uv run pytest
 uv run ruff check .
 ```
+
+## 開發路線圖（Roadmap）
+
+- [x] **Phase 1 — 基礎後端與快取架構**
+  - Riot TFT API 非同步 Client（雙視窗 Rate Limiter、429 重試、TW2 區域路由）
+  - Docker Compose（PostgreSQL 16 + Redis 7）與增量同步入庫
+  - Riot Data Dragon 繁體中文靜態字典（資料驅動、含官方圖示）
+  - Redis Cache-Aside 快取層與同步時自動清除快取
+  - Streamlit 初期互動儀表板與 GitHub Actions CI
+- [ ] **Phase 2A — 高分場數據引擎**
+  - 排程收集菁英／宗師與追蹤高手對局（`tft-league-v1`）
+  - 自動陣容分群產出 Tier 表、推薦裝備與神器／轉職 Delta 分析
+  - 遊戲內團隊規劃器陣容碼（Team Planner Code）產生與解析
+- [ ] **Phase 2B — 美版版本更新與熱補丁圖文整理器**
+  - 定時監控美版 Riot 官網公告與熱補丁（Mid-Patch Updates）異動
+  - 透過 `en_US ↔ zh_TW` 雙語字典對齊，自動配上繁中譯名與英雄／裝備／羈絆圖片
+- [ ] **Phase 3 — 正式 Web 前端**
+  - 升級為 React / Next.js + Tailwind CSS，打造互動式六角棋盤陣容規劃器與版本改動牆
+- [ ] **Phase 4 — 本機視覺感知助手與 AI 覆盤**
+  - 純螢幕截圖＋CV/OCR 紀錄每回合經濟、血量與陣容時間軸（不讀遊戲記憶體）
+  - 依當前裝備／留牌即時推薦轉陣方向，並結合 LLM 產出賽後回合覆盤報告

@@ -1,10 +1,16 @@
 from typing import Annotated
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.cache.redis_cache import (
+    RedisCache,
+    get_redis_cache,
+    make_player_cache_pattern,
+    make_summary_cache_key,
+)
 from app.clients.ddragon import DataDragonClient
 from app.clients.riot import RiotAPIError, RiotAuthError, RiotNotFoundError, RiotTFTClient
 from app.config import get_settings
@@ -21,6 +27,7 @@ from app.services.sync import SyncResult, sync_player_matches
 router = APIRouter()
 
 DBSession = Annotated[AsyncSession, Depends(get_db_session)]
+CacheDep = Annotated[RedisCache, Depends(get_redis_cache)]
 
 
 class MatchListItem(BaseModel):
@@ -43,14 +50,19 @@ async def health_check() -> dict[str, str]:
 @router.post("/api/static/sync", response_model=StaticSyncResult)
 async def sync_static_dictionary(
     session: DBSession,
+    cache: CacheDep,
     locale: str = Query(default="zh_TW"),
 ) -> StaticSyncResult:
     """Download latest TFT champion/trait/item names & icons from Riot Data Dragon."""
     try:
         async with DataDragonClient() as client:
-            return await sync_static_assets(session=session, client=client, locale=locale)
+            result = await sync_static_assets(session=session, client=client, locale=locale)
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Failed to fetch Data Dragon: {exc}") from exc
+
+    # Clear cached summaries so updated display names/icons take effect immediately
+    await cache.delete_by_pattern("tft:summary:*")
+    return result
 
 
 @router.post("/api/players/{platform}/{game_name}/{tag_line}/sync", response_model=SyncResult)
@@ -59,6 +71,7 @@ async def sync_player(
     game_name: str,
     tag_line: str,
     session: DBSession,
+    cache: CacheDep,
     count: int = Query(default=20, ge=1, le=50),
 ) -> SyncResult:
     """Incrementally fetch and store recent TFT matches in PostgreSQL."""
@@ -68,7 +81,7 @@ async def sync_player(
 
     try:
         async with RiotTFTClient(api_key=settings.riot_api_key) as client:
-            return await sync_player_matches(
+            result = await sync_player_matches(
                 session=session,
                 client=client,
                 game_name=game_name,
@@ -85,17 +98,25 @@ async def sync_player(
     except RiotAPIError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    # Invalidate stale cached summaries for this player whenever new matches arrive
+    if result.newly_synced > 0:
+        await cache.delete_by_pattern(make_player_cache_pattern(platform, result.puuid))
+
+    return result
+
 
 @router.get("/api/players/{platform}/{game_name}/{tag_line}/summary", response_model=PlayerSummary)
 async def get_player_summary(
     platform: str,
     game_name: str,
     tag_line: str,
+    response: Response,
     session: DBSession,
+    cache: CacheDep,
     limit: int = Query(default=20, ge=1, le=100),
     locale: str = Query(default="zh_TW"),
 ) -> PlayerSummary:
-    """Compute personal TFT summary directly from PostgreSQL without calling Riot API."""
+    """Compute personal TFT summary with Redis caching (Cache-Aside pattern)."""
     player = await get_player_by_riot_id(session, game_name, tag_line, platform)
     if player is None:
         raise HTTPException(
@@ -103,10 +124,20 @@ async def get_player_summary(
             detail="Player not found in database. Call POST /sync first to import matches.",
         )
 
+    cache_key = make_summary_cache_key(platform, player.puuid, limit, locale)
+    cached = await cache.get_json(cache_key)
+    if cached is not None:
+        response.headers["X-Cache"] = "HIT"
+        return PlayerSummary.model_validate(cached)
+
     rows = await get_recent_player_matches(session, player.puuid, limit=limit)
     asset_lookup = await get_static_asset_lookup(session, locale=locale)
     participants = [participant for participant, _ in rows]
-    return build_player_summary_from_participants(participants, asset_lookup=asset_lookup)
+    summary = build_player_summary_from_participants(participants, asset_lookup=asset_lookup)
+
+    await cache.set_json(cache_key, summary.model_dump())
+    response.headers["X-Cache"] = "MISS"
+    return summary
 
 
 @router.get(

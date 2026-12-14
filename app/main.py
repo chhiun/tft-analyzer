@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.api.routes import router
+from app.cache.redis_cache import close_redis_cache
 from app.db.init_db import init_db
 from app.db.session import engine
 
@@ -14,6 +15,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await close_redis_cache()
         await engine.dispose()
 
 
