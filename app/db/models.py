@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Integer, String, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -27,6 +27,11 @@ class Match(Base):
     __tablename__ = "matches"
 
     match_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    platform: Mapped[str] = mapped_column(String(16), nullable=False, default="unknown", index=True)
+    patch: Mapped[str] = mapped_column(String(32), nullable=False, default="unknown", index=True)
+    elo_bucket: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="unknown", index=True
+    )
     game_datetime: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     game_version: Mapped[str] = mapped_column(String(128), nullable=False)
     tft_set_number: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
@@ -69,6 +74,37 @@ class StaticAsset(Base):
     icon_url: Mapped[str | None] = mapped_column(String(512))
     ddragon_version: Mapped[str] = mapped_column(String(32), nullable=False)
     extra: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class TrackedPlayer(Base):
+    """High-elo ladder players or custom-tracked pros/streamers for dataset crawling."""
+
+    __tablename__ = "tracked_players"
+
+    puuid: Mapped[str] = mapped_column(String(100), primary_key=True)
+    platform: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    label: Mapped[str] = mapped_column(String(128), nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    league_points: Mapped[int | None] = mapped_column(Integer)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    last_crawled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class TeamPlannerCode(Base):
+    """Official champion -> numeric Team Planner Code mapping per TFT set."""
+
+    __tablename__ = "team_planner_codes"
+
+    tft_set: Mapped[str] = mapped_column(String(32), primary_key=True)
+    character_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    planner_code: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )

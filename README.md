@@ -70,10 +70,10 @@ uv run ruff check .
   - Riot Data Dragon 繁體中文靜態字典（資料驅動、含官方圖示）
   - Redis Cache-Aside 快取層與同步時自動清除快取
   - Streamlit 初期互動儀表板與 GitHub Actions CI
-- [ ] **Phase 2A — 高分場數據引擎**
-  - 排程收集菁英／宗師與追蹤高手對局（`tft-league-v1`）
-  - 自動陣容分群產出 Tier 表、推薦裝備與神器／轉職 Delta 分析
-  - 遊戲內團隊規劃器陣容碼（Team Planner Code）產生與解析
+- [x] **Phase 2A — 高分場數據引擎**
+  - 排程收集台美服菁英～翡翠與追蹤高手對局（`tft-league-v1`，自動翻頁、分波斷點續傳、版本與分段標籤）
+  - Bitmask + 倒排索引快速分群（2 萬+ 盤面 1.4 秒完成）、綜合評級（強度＋場次）與條件陣標籤、神器／轉職 Delta 分析
+  - 遊戲內團隊規劃器陣容碼（v2 Team Planner Code）雙向編碼與解碼
 - [ ] **Phase 2B — 美版版本更新與熱補丁圖文整理器**
   - 定時監控美版 Riot 官網公告與熱補丁（Mid-Patch Updates）異動
   - 透過 `en_US ↔ zh_TW` 雙語字典對齊，自動配上繁中譯名與英雄／裝備／羈絆圖片

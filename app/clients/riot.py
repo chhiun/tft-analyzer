@@ -162,3 +162,76 @@ class RiotTFTClient:
             f"/tft/match/v1/matches/{match_id}"
         )
         return await self._request(url)
+
+    async def get_league_entries(
+        self,
+        tier: str = "challenger",
+        platform: str = "tw2",
+        queue: str = "RANKED_TFT",
+    ) -> list[dict[str, Any]]:
+        """Fetch high-elo ladder entries (challenger / grandmaster / master) sorted by LP."""
+        normalized_tier = tier.lower().strip()
+        if normalized_tier not in ("challenger", "grandmaster", "master"):
+            raise ValueError(
+                f"Unsupported tier '{tier}'. Choose from: challenger, grandmaster, master"
+            )
+        # Validate platform exists in our mapping
+        self.resolve_routing(platform)
+        host = platform.lower().strip()
+        url = f"https://{host}.api.riotgames.com/tft/league/v1/{normalized_tier}"
+        data = await self._request(url, params={"queue": queue})
+        entries: list[dict[str, Any]] = data.get("entries", [])
+        entries.sort(key=lambda e: int(e.get("leaguePoints", 0)), reverse=True)
+        return entries
+
+    async def get_division_entries(
+        self,
+        tier: str = "DIAMOND",
+        division: str = "I",
+        platform: str = "tw2",
+        page: int = 1,
+        queue: str = "RANKED_TFT",
+    ) -> list[dict[str, Any]]:
+        """Fetch divisional ladder entries (e.g. DIAMOND I-IV) sorted by LP descending."""
+        normalized_tier = tier.upper().strip()
+        normalized_div = division.upper().strip()
+        valid_tiers = ("DIAMOND", "EMERALD", "PLATINUM", "GOLD", "SILVER", "BRONZE", "IRON")
+        if normalized_tier not in valid_tiers:
+            raise ValueError(f"Unsupported divisional tier '{tier}'.")
+        if normalized_div not in ("I", "II", "III", "IV"):
+            raise ValueError(f"Unsupported division '{division}'. Choose I, II, III, or IV.")
+
+        self.resolve_routing(platform)
+        host = platform.lower().strip()
+        url = (
+            f"https://{host}.api.riotgames.com"
+            f"/tft/league/v1/entries/{normalized_tier}/{normalized_div}"
+        )
+        entries: list[dict[str, Any]] = await self._request(
+            url, params={"queue": queue, "page": page}
+        )
+        entries.sort(key=lambda e: int(e.get("leaguePoints", 0)), reverse=True)
+        return entries
+
+    async def get_all_division_entries(
+        self,
+        tier: str = "DIAMOND",
+        division: str = "I",
+        platform: str = "tw2",
+        queue: str = "RANKED_TFT",
+        max_pages: int = 20,
+    ) -> list[dict[str, Any]]:
+        """Fetch all pages of a divisional ladder (e.g. all Diamond IV pages)."""
+        all_entries: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            page_entries = await self.get_division_entries(
+                tier=tier, division=division, platform=platform, page=page, queue=queue
+            )
+            if not page_entries:
+                break
+            all_entries.extend(page_entries)
+            # Riot returns 205 entries per full page; fewer indicates the last page
+            if len(page_entries) < 205:
+                break
+        all_entries.sort(key=lambda e: int(e.get("leaguePoints", 0)), reverse=True)
+        return all_entries

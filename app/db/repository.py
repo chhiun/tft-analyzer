@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -5,8 +6,38 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.clients.cdragon import TeamPlannerEntry
 from app.clients.ddragon import StaticAssetEntry
-from app.db.models import Match, Participant, Player, StaticAsset
+from app.db.models import Match, Participant, Player, StaticAsset, TeamPlannerCode, TrackedPlayer
+
+_PATCH_RE = re.compile(r"\b(\d+\.\d+)\b")
+
+
+def extract_patch_from_version(game_version: str, fallback_patch: str = "unknown") -> str:
+    """Extract normalized major.minor patch (e.g. '16.24') from Riot game_version or fallback."""
+    match = _PATCH_RE.search(game_version or "")
+    if match:
+        return match.group(1)
+    fallback_match = _PATCH_RE.search(fallback_patch or "")
+    if fallback_match:
+        return fallback_match.group(1)
+    return fallback_patch or "unknown"
+
+
+def extract_platform_from_match_id(match_id: str) -> str:
+    """Extract lowercase platform prefix from a match_id such as 'TW2_471747628' -> 'tw2'."""
+    if "_" in match_id:
+        return match_id.split("_", 1)[0].lower()
+    return "unknown"
+
+
+async def get_latest_ddragon_patch(session: AsyncSession) -> str:
+    """Return latest normalized patch (e.g. '16.24') from static_assets if synced."""
+    stmt = select(func.max(StaticAsset.ddragon_version))
+    ver = (await session.execute(stmt)).scalar_one_or_none()
+    if not ver:
+        return "unknown"
+    return extract_patch_from_version(str(ver))
 
 
 async def upsert_player(
@@ -43,30 +74,41 @@ async def upsert_player(
 async def get_existing_match_ids(
     session: AsyncSession,
     match_ids: list[str],
+    chunk_size: int = 2000,
 ) -> set[str]:
     """Return the subset of match_ids that are already stored in PostgreSQL."""
     if not match_ids:
         return set()
-    stmt = select(Match.match_id).where(Match.match_id.in_(match_ids))
-    result = await session.execute(stmt)
-    return set(result.scalars().all())
+    existing: set[str] = set()
+    for idx in range(0, len(match_ids), chunk_size):
+        chunk = match_ids[idx : idx + chunk_size]
+        stmt = select(Match.match_id).where(Match.match_id.in_(chunk))
+        result = await session.execute(stmt)
+        existing.update(result.scalars().all())
+    return existing
 
 
 async def save_match_payload(
     session: AsyncSession,
     payload: dict[str, Any],
+    fallback_patch: str = "unknown",
+    elo_bucket: str = "unknown",
 ) -> None:
     """Persist a single Riot tft-match-v1 JSON payload into matches + participants."""
     metadata = payload.get("metadata", {})
     info = payload.get("info", {})
     match_id = metadata["match_id"]
+    game_version = str(info.get("game_version", ""))
 
     match_stmt = (
         pg_insert(Match)
         .values(
             match_id=match_id,
+            platform=extract_platform_from_match_id(match_id),
+            patch=extract_patch_from_version(game_version, fallback_patch=fallback_patch),
+            elo_bucket=elo_bucket,
             game_datetime=int(info.get("game_datetime", 0)),
-            game_version=str(info.get("game_version", "")),
+            game_version=game_version,
             tft_set_number=int(info.get("tft_set_number", 0)),
             queue_id=int(info.get("queue_id", 0)),
             raw_json=payload,
@@ -195,3 +237,173 @@ async def get_static_asset_lookup(
         (category, api_id): (display_name, icon_url)
         for category, api_id, display_name, icon_url in result.all()
     }
+
+
+async def upsert_tracked_players(
+    session: AsyncSession,
+    players: list[dict[str, Any]],
+    chunk_size: int = 500,
+) -> None:
+    """Insert or update tracked high-elo or custom streamer players in safe batches."""
+    if not players:
+        return
+    deduped = {p["puuid"]: p for p in players}
+    rows = list(deduped.values())
+    for idx in range(0, len(rows), chunk_size):
+        batch = rows[idx : idx + chunk_size]
+        stmt = pg_insert(TrackedPlayer).values(batch)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[TrackedPlayer.puuid],
+            set_={
+                "platform": stmt.excluded.platform,
+                "label": stmt.excluded.label,
+                "source": stmt.excluded.source,
+                "league_points": stmt.excluded.league_points,
+                "is_active": stmt.excluded.is_active,
+                "updated_at": func.now(),
+            },
+        )
+        await session.execute(stmt)
+
+
+async def list_tracked_players(
+    session: AsyncSession,
+    platform: str | None = None,
+    source: str | None = None,
+    active_only: bool = True,
+    limit: int = 100,
+) -> list[TrackedPlayer]:
+    stmt = select(TrackedPlayer)
+    if platform:
+        stmt = stmt.where(TrackedPlayer.platform == platform.lower())
+    if source:
+        stmt = stmt.where(TrackedPlayer.source == source.lower())
+    if active_only:
+        stmt = stmt.where(TrackedPlayer.is_active.is_(True))
+    stmt = stmt.order_by(
+        TrackedPlayer.league_points.desc().nullslast(),
+        TrackedPlayer.updated_at.desc(),
+    ).limit(limit)
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def mark_tracked_players_crawled(
+    session: AsyncSession,
+    puuids: list[str],
+    chunk_size: int = 2000,
+) -> None:
+    if not puuids:
+        return
+    now = datetime.now(UTC)
+    for idx in range(0, len(puuids), chunk_size):
+        chunk = puuids[idx : idx + chunk_size]
+        stmt = (
+            TrackedPlayer.__table__.update()
+            .where(TrackedPlayer.puuid.in_(chunk))
+            .values(last_crawled_at=now)
+        )
+        await session.execute(stmt)
+
+
+async def get_warehouse_stats(session: AsyncSession) -> dict[str, int]:
+    """Return high-level counts of stored matches, participants, and tracked players."""
+    total_matches = (await session.execute(select(func.count(Match.match_id)))).scalar_one()
+    ranked_matches = (
+        await session.execute(select(func.count(Match.match_id)).where(Match.queue_id == 1100))
+    ).scalar_one()
+    total_participants = (
+        await session.execute(select(func.count()).select_from(Participant))
+    ).scalar_one()
+    tracked_count = (
+        await session.execute(
+            select(func.count(TrackedPlayer.puuid)).where(TrackedPlayer.is_active.is_(True))
+        )
+    ).scalar_one()
+    return {
+        "total_matches": int(total_matches),
+        "ranked_matches": int(ranked_matches),
+        "total_participants": int(total_participants),
+        "tracked_players": int(tracked_count),
+    }
+
+
+async def get_ranked_meta_boards(
+    session: AsyncSession,
+    tft_set_number: int | None = None,
+    patch: str | None = None,
+    platform: str | None = None,
+    elo_buckets: list[str] | None = None,
+    limit: int = 30000,
+) -> tuple[int | None, list[Participant]]:
+    """Load recent Ranked TFT (queue_id=1100) participant boards for meta analysis.
+
+    Supports filtering by tft_set_number, normalized patch (e.g. '16.24'),
+    platform ('tw2' / 'na1'), and elo_buckets (e.g. ['master_plus', 'diamond']).
+    """
+    resolved_set = tft_set_number
+    if resolved_set is None:
+        latest_set_stmt = select(func.max(Match.tft_set_number)).where(Match.queue_id == 1100)
+        resolved_set = (await session.execute(latest_set_stmt)).scalar_one_or_none()
+        if resolved_set is None:
+            return None, []
+
+    stmt = (
+        select(Participant)
+        .join(Match, Participant.match_id == Match.match_id)
+        .where(Match.queue_id == 1100, Match.tft_set_number == resolved_set)
+    )
+    if patch:
+        stmt = stmt.where(Match.patch == patch)
+    if platform:
+        stmt = stmt.where(Match.platform == platform.lower())
+    if elo_buckets:
+        stmt = stmt.where(Match.elo_bucket.in_(elo_buckets))
+
+    stmt = stmt.order_by(Match.game_datetime.desc()).limit(limit)
+    result = await session.execute(stmt)
+    return int(resolved_set), list(result.scalars().all())
+
+
+async def upsert_team_planner_codes(
+    session: AsyncSession,
+    entries: list[TeamPlannerEntry],
+    chunk_size: int = 300,
+) -> None:
+    """Batch upsert champion -> Team Planner Code mappings into PostgreSQL."""
+    if not entries:
+        return
+    deduped = {(e.tft_set, e.character_id): e for e in entries}
+    rows = [
+        {
+            "tft_set": e.tft_set,
+            "character_id": e.character_id,
+            "planner_code": e.planner_code,
+            "display_name": e.display_name,
+        }
+        for e in deduped.values()
+    ]
+    for idx in range(0, len(rows), chunk_size):
+        batch = rows[idx : idx + chunk_size]
+        stmt = pg_insert(TeamPlannerCode).values(batch)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[TeamPlannerCode.tft_set, TeamPlannerCode.character_id],
+            set_={
+                "planner_code": stmt.excluded.planner_code,
+                "display_name": stmt.excluded.display_name,
+                "updated_at": func.now(),
+            },
+        )
+        await session.execute(stmt)
+
+
+async def get_team_planner_mapping(
+    session: AsyncSession,
+    tft_set: str,
+) -> dict[str, int]:
+    """Return mapping of character_id -> integer planner_code for a given set (e.g. 'TFTSet18')."""
+    stmt = select(TeamPlannerCode.character_id, TeamPlannerCode.planner_code).where(
+        TeamPlannerCode.tft_set == tft_set
+    )
+    result = await session.execute(stmt)
+    return {cid: int(code) for cid, code in result.all()}

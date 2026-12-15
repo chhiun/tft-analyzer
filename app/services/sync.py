@@ -4,7 +4,12 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.riot import RiotTFTClient
-from app.db.repository import get_existing_match_ids, save_match_payload, upsert_player
+from app.db.repository import (
+    get_existing_match_ids,
+    get_latest_ddragon_patch,
+    save_match_payload,
+    upsert_player,
+)
 
 
 class SyncResult(BaseModel):
@@ -57,8 +62,14 @@ async def sync_player_matches(
         tag_line=canonical_tag,
         platform=platform,
     )
+    fallback_patch = await get_latest_ddragon_patch(session)
     for payload in new_payloads:
-        await save_match_payload(session, payload)
+        await save_match_payload(
+            session,
+            payload,
+            fallback_patch=fallback_patch,
+            elo_bucket="personal",
+        )
 
     await session.commit()
 
