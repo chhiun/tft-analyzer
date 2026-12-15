@@ -1,4 +1,5 @@
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -8,7 +9,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.cdragon import TeamPlannerEntry
 from app.clients.ddragon import StaticAssetEntry
-from app.db.models import Match, Participant, Player, StaticAsset, TeamPlannerCode, TrackedPlayer
+from app.db.models import (
+    Match,
+    Participant,
+    PatchRelease,
+    Player,
+    StaticAsset,
+    TeamPlannerCode,
+    TrackedPlayer,
+)
+
+
+@dataclass(frozen=True)
+class BilingualEntity:
+    category: str  # "champion" | "trait" | "item"
+    api_id: str
+    en_name: str
+    zh_tw_name: str
+    icon_url: str | None
 
 _PATCH_RE = re.compile(r"\b(\d+\.\d+)\b")
 
@@ -407,3 +425,118 @@ async def get_team_planner_mapping(
     )
     result = await session.execute(stmt)
     return {cid: int(code) for cid, code in result.all()}
+
+
+def _normalize_en_key(name: str) -> str:
+    cleaned = name.replace("\u2019", "'").replace("\u2018", "'").replace("\xa0", " ")
+    cleaned = re.sub(r"\([^)]*\)", "", cleaned)
+    return re.sub(r"[^a-z0-9]", "", cleaned.lower())
+
+
+async def get_bilingual_entity_lookup(
+    session: AsyncSession,
+) -> dict[tuple[str, str], BilingualEntity]:
+    """Build (category, normalized_en_name) -> BilingualEntity bridging en_US to zh_TW + icons."""
+    en_rows = (
+        await session.execute(
+            select(
+                StaticAsset.category,
+                StaticAsset.api_id,
+                StaticAsset.display_name,
+                StaticAsset.icon_url,
+            ).where(StaticAsset.locale == "en_US")
+        )
+    ).all()
+
+    zh_rows = (
+        await session.execute(
+            select(
+                StaticAsset.category,
+                StaticAsset.api_id,
+                StaticAsset.display_name,
+                StaticAsset.icon_url,
+            ).where(StaticAsset.locale == "zh_TW")
+        )
+    ).all()
+
+    zh_by_key: dict[tuple[str, str], tuple[str, str | None]] = {
+        (cat, aid): (name, icon) for cat, aid, name, icon in zh_rows
+    }
+
+    lookup: dict[tuple[str, str], BilingualEntity] = {}
+    for cat, aid, en_name, en_icon in en_rows:
+        norm = _normalize_en_key(en_name)
+        if not norm:
+            continue
+        zh_name, zh_icon = zh_by_key.get((cat, aid), (en_name, en_icon))
+        entity = BilingualEntity(
+            category=cat,
+            api_id=aid,
+            en_name=en_name,
+            zh_tw_name=zh_name,
+            icon_url=zh_icon or en_icon,
+        )
+        # Prefer Set 19 / newer entries if duplicate champion names exist across variants
+        existing = lookup.get((cat, norm))
+        if existing is None or "19" in aid:
+            lookup[(cat, norm)] = entity
+
+    return lookup
+
+
+async def upsert_patch_release(
+    session: AsyncSession,
+    patch_tag: str,
+    base_patch: str,
+    title: str,
+    is_hotfix: bool,
+    released_at: datetime,
+    source_url: str,
+    content_hash: str,
+    changes: list[dict[str, Any]],
+    raw_summary: str = "",
+) -> str:
+    """Upsert a patch or hotfix release and return 'created', 'updated', or 'unchanged'."""
+    existing = await session.get(PatchRelease, patch_tag)
+    if existing is None:
+        session.add(
+            PatchRelease(
+                patch_tag=patch_tag,
+                base_patch=base_patch,
+                title=title,
+                is_hotfix=is_hotfix,
+                released_at=released_at,
+                source_url=source_url,
+                content_hash=content_hash,
+                changes=changes,
+                raw_summary=raw_summary,
+            )
+        )
+        return "created"
+
+    if existing.content_hash == content_hash and existing.changes == changes:
+        return "unchanged"
+
+    existing.base_patch = base_patch
+    existing.title = title
+    existing.is_hotfix = is_hotfix
+    existing.released_at = released_at
+    existing.source_url = source_url
+    existing.content_hash = content_hash
+    existing.changes = changes
+    existing.raw_summary = raw_summary
+    return "updated"
+
+
+async def list_patch_releases(session: AsyncSession, limit: int = 20) -> list[PatchRelease]:
+    stmt = (
+        select(PatchRelease)
+        .order_by(PatchRelease.released_at.desc(), PatchRelease.is_hotfix.desc())
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def get_patch_release(session: AsyncSession, patch_tag: str) -> PatchRelease | None:
+    return await session.get(PatchRelease, patch_tag)

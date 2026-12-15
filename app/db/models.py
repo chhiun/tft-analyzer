@@ -108,3 +108,24 @@ class TeamPlannerCode(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+
+class PatchRelease(Base):
+    """Official TFT patch & hotfix releases with timestamps and structured balance changes."""
+
+    __tablename__ = "patch_releases"
+
+    patch_tag: Mapped[str] = mapped_column(String(64), primary_key=True)
+    base_patch: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(256), nullable=False)
+    is_hotfix: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    released_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, index=True
+    )
+    source_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    changes: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    raw_summary: Mapped[str] = mapped_column(String(4000), nullable=False, default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )

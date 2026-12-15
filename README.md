@@ -74,9 +74,9 @@ uv run ruff check .
   - 排程收集台美服菁英～翡翠與追蹤高手對局（`tft-league-v1`，自動翻頁、分波斷點續傳、版本與分段標籤）
   - Bitmask + 倒排索引快速分群（2 萬+ 盤面 1.4 秒完成）、綜合評級（強度＋場次）與條件陣標籤、神器／轉職 Delta 分析
   - 遊戲內團隊規劃器陣容碼（v2 Team Planner Code）雙向編碼與解碼
-- [ ] **Phase 2B — 美版版本更新與熱補丁圖文整理器**
-  - 定時監控美版 Riot 官網公告與熱補丁（Mid-Patch Updates）異動
-  - 透過 `en_US ↔ zh_TW` 雙語字典對齊，自動配上繁中譯名與英雄／裝備／羈絆圖片
+- [x] **Phase 2B — 美版版本更新與熱補丁圖文整理器**
+  - 定時監控美版 Riot 官網公告與熱補丁（Mid-Patch Updates）異動並寫入 `patch_releases` 時間表
+  - 透過 `en_US ↔ zh_TW` 雙語字典對齊，自動配上繁中譯名與英雄／裝備／羈絆圖片並匯出 Markdown 報告
 - [ ] **Phase 3 — 正式 Web 前端**
   - 升級為 React / Next.js + Tailwind CSS，打造互動式六角棋盤陣容規劃器與版本改動牆
 - [ ] **Phase 4 — 本機視覺感知助手與 AI 覆盤**

@@ -2,6 +2,7 @@ from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,15 +14,19 @@ from app.cache.redis_cache import (
 )
 from app.clients.cdragon import CommunityDragonClient
 from app.clients.ddragon import DataDragonClient
+from app.clients.patch_notes import RiotPatchNotesClient
 from app.clients.riot import RiotAPIError, RiotAuthError, RiotNotFoundError, RiotTFTClient
 from app.config import get_settings
 from app.db.repository import (
+    get_bilingual_entity_lookup,
+    get_patch_release,
     get_player_by_riot_id,
     get_ranked_meta_boards,
     get_recent_player_matches,
     get_static_asset_lookup,
     get_team_planner_mapping,
     get_warehouse_stats,
+    list_patch_releases,
     list_tracked_players,
 )
 from app.db.session import get_db_session
@@ -36,6 +41,14 @@ from app.services.meta_analyzer import (
     SpecialItemsResponse,
     analyze_meta_comps,
     analyze_special_items,
+)
+from app.services.patch_parser import (
+    PatchChangeEntry,
+    PatchReleaseOut,
+    PatchSyncResult,
+    parse_plain_hotfix_text,
+    render_patch_markdown,
+    sync_latest_patch_notes,
 )
 from app.services.static_data import StaticSyncResult, sync_static_assets
 from app.services.summary import PlayerSummary, build_player_summary_from_participants
@@ -476,3 +489,87 @@ async def decode_planner_code(
         return decode_team_code(cleaned, mapping, asset_lookup=asset_lookup)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class ParseHotfixTextRequest(BaseModel):
+    raw_text: str
+
+
+@router.post("/api/patches/sync", response_model=PatchSyncResult)
+async def sync_us_patch_notes(
+    session: DBSession,
+    max_articles: int = Query(default=1, ge=1, le=5),
+) -> PatchSyncResult:
+    """Scrape latest US Riot TFT patch notes & Mid-Patch Updates (hotfixes) with bilingual icons."""
+    try:
+        async with RiotPatchNotesClient() as client:
+            return await sync_latest_patch_notes(
+                session=session, client=client, max_articles=max_articles
+            )
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to sync patch notes: {exc}") from exc
+
+
+@router.get("/api/patches", response_model=list[PatchReleaseOut])
+async def get_patch_releases(
+    session: DBSession,
+    limit: int = Query(default=20, ge=1, le=50),
+) -> list[PatchReleaseOut]:
+    """List all synced official patches and hotfixes newest-first."""
+    rows = await list_patch_releases(session, limit=limit)
+    return [
+        PatchReleaseOut(
+            patch_tag=r.patch_tag,
+            base_patch=r.base_patch,
+            title=r.title,
+            is_hotfix=r.is_hotfix,
+            released_at=r.released_at,
+            source_url=r.source_url,
+            content_hash=r.content_hash,
+            changes=[PatchChangeEntry.model_validate(c) for c in r.changes],
+            raw_summary=r.raw_summary,
+        )
+        for r in rows
+    ]
+
+
+@router.get("/api/patches/{patch_tag}", response_model=PatchReleaseOut)
+async def get_single_patch_release(
+    patch_tag: str,
+    session: DBSession,
+) -> PatchReleaseOut:
+    """Return structured bilingual balance changes with icons for a single patch/hotfix."""
+    r = await get_patch_release(session, patch_tag)
+    if r is None:
+        raise HTTPException(status_code=404, detail=f"Patch release '{patch_tag}' not found.")
+    return PatchReleaseOut(
+        patch_tag=r.patch_tag,
+        base_patch=r.base_patch,
+        title=r.title,
+        is_hotfix=r.is_hotfix,
+        released_at=r.released_at,
+        source_url=r.source_url,
+        content_hash=r.content_hash,
+        changes=[PatchChangeEntry.model_validate(c) for c in r.changes],
+        raw_summary=r.raw_summary,
+    )
+
+
+@router.get("/api/patches/{patch_tag}/markdown", response_class=PlainTextResponse)
+async def export_patch_markdown(
+    patch_tag: str,
+    session: DBSession,
+) -> PlainTextResponse:
+    """Export an illustrated Traditional Chinese Markdown report for a patch or hotfix."""
+    release = await get_single_patch_release(patch_tag, session)
+    return PlainTextResponse(content=render_patch_markdown(release), media_type="text/markdown")
+
+
+@router.post("/api/patches/parse-text", response_model=list[PatchChangeEntry])
+async def parse_manual_hotfix_text(
+    body: ParseHotfixTextRequest,
+    session: DBSession,
+) -> list[PatchChangeEntry]:
+    """Translate & attach official icons to manually pasted English hotfix notes (e.g. X posts)."""
+    lookup = await get_bilingual_entity_lookup(session)
+    return parse_plain_hotfix_text(body.raw_text, lookup)
